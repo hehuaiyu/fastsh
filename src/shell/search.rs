@@ -66,7 +66,7 @@ impl Drop for WalkPermit {
 pub(super) fn is_default_noise_dir(name: &str) -> bool {
     matches!(
         name,
-        "target" | "node_modules" | "__pycache__" | ".venv" | ".mypy_cache" | ".pytest_cache"
+        "target" | "node_modules" | "__pycache__" | ".venv" | "venv" | ".mypy_cache" | ".pytest_cache"
     )
 }
 
@@ -502,6 +502,39 @@ impl WorkspaceWalk {
         Visit: Fn(&mut S, &WalkedEntryRef<'_>, Option<Arc<Vec<u8>>>) + Sync,
         Flush: Fn(S) + Sync,
     {
+        Self::visit_entries_parallel_with_stop(
+            cfg,
+            ctx,
+            ov,
+            cache_small_bytes,
+            files_only,
+            include_root_dir,
+            None,
+            init_worker,
+            visit,
+            flush_worker,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_entries_parallel_with_stop<S, Init, Visit, Flush>(
+        cfg: &WalkConfig<'_>,
+        ctx: &ExecCtx,
+        ov: Option<&Override>,
+        cache_small_bytes: bool,
+        files_only: bool,
+        include_root_dir: bool,
+        early_stop: Option<&AtomicBool>,
+        init_worker: Init,
+        visit: Visit,
+        flush_worker: Flush,
+    ) -> Result<VisitOutcome, String>
+    where
+        S: Send,
+        Init: Fn() -> S + Sync,
+        Visit: Fn(&mut S, &WalkedEntryRef<'_>, Option<Arc<Vec<u8>>>) + Sync,
+        Flush: Fn(S) + Sync,
+    {
         if cfg.roots.is_empty() {
             return Ok(VisitOutcome {
                 errors: Vec::new(),
@@ -577,7 +610,9 @@ impl WorkspaceWalk {
                                     }
                                     let end = (start + STEAL_CHUNK).min(entries.len());
                                     for e in &entries[start..end] {
-                                        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                        if ctx.stats.abort_flag.load(Ordering::Relaxed)
+                                            || early_stop.is_some_and(|s| s.load(Ordering::Relaxed))
+                                        {
                                             break;
                                         }
                                         if files_only && !e.is_file {
@@ -632,7 +667,9 @@ impl WorkspaceWalk {
                                         };
                                         visit_ref(&mut state, &walked, None);
                                     }
-                                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                    if ctx.stats.abort_flag.load(Ordering::Relaxed)
+                                        || early_stop.is_some_and(|s| s.load(Ordering::Relaxed))
+                                    {
                                         break;
                                     }
                                 }
@@ -753,7 +790,9 @@ impl WorkspaceWalk {
                 let root_disp_ref = single_root_display.as_ref();
 
                 Box::new(move |entry| {
-                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed)
+                        || early_stop.is_some_and(|s| s.load(Ordering::Relaxed))
+                    {
                         return WalkState::Quit;
                     }
                     let e = match entry {
@@ -937,7 +976,9 @@ impl WorkspaceWalk {
                     if let Some(ref mut s) = wf.state {
                         visit_ref(s, &walked, preloaded);
                     }
-                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed)
+                        || early_stop.is_some_and(|s| s.load(Ordering::Relaxed))
+                    {
                         WalkState::Quit
                     } else {
                         WalkState::Continue
@@ -947,6 +988,7 @@ impl WorkspaceWalk {
         });
 
         let aborted = ctx.stats.abort_flag.load(Ordering::Relaxed);
+        let stopped_early = early_stop.is_some_and(|s| s.load(Ordering::Relaxed));
         let errs = errors
             .lock()
             .map_err(|_| "lock poisoned".to_string())?
@@ -955,7 +997,7 @@ impl WorkspaceWalk {
             Self::count_skipped_root(cfg.roots, cfg.hidden, cfg.no_ignore, apply_default_noise);
 
         if let Some((dw, tree_epoch)) =
-            walk_ticket.filter(|_| record_tree && errs.is_empty() && !aborted)
+            walk_ticket.filter(|_| record_tree && errs.is_empty() && !aborted && !stopped_early)
         {
             let tree_vec =
                 std::mem::take(&mut *collected_tree.lock().unwrap_or_else(|e| e.into_inner()));
@@ -3230,15 +3272,27 @@ pub(super) fn run_fd_full_sync(
     // Filter inside the visit closure so rejected entries never allocate an
     // owned `WalkedFile`; only matches are pushed.
     let matched: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let outcome = WorkspaceWalk::visit_entries_parallel(
+    let early_stop = AtomicBool::new(false);
+    let found_count = AtomicUsize::new(0);
+    let scanned_count = AtomicUsize::new(0);
+    let early_match_cap = max_results.map(|n| n.saturating_mul(4).max(64));
+    let outcome = WorkspaceWalk::visit_entries_parallel_with_stop(
         &walk_cfg,
         ctx,
         ov.as_ref(),
         false,
         false,
         false,
+        max_results.is_some().then_some(&early_stop),
         Vec::<String>::new,
         |local, entry, _bytes| {
+            if let Some(limit) = max_results {
+                let scanned = scanned_count.fetch_add(1, Ordering::Relaxed) + 1;
+                if scanned >= 20_000 && found_count.load(Ordering::Relaxed) >= limit {
+                    early_stop.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
             if !types.is_empty() {
                 let matches_t = types.iter().any(|t| match t {
                     'f' => entry.is_file,
@@ -3280,6 +3334,12 @@ pub(super) fn run_fd_full_sync(
             } else {
                 rel.to_string()
             });
+            if let (Some(limit), Some(cap)) = (max_results, early_match_cap) {
+                let found = found_count.fetch_add(1, Ordering::Relaxed) + 1;
+                if found >= cap || (found >= limit && scanned_count.load(Ordering::Relaxed) >= 20_000) {
+                    early_stop.store(true, Ordering::Relaxed);
+                }
+            }
         },
         |mut local| {
             if !local.is_empty() {
@@ -3290,7 +3350,30 @@ pub(super) fn run_fd_full_sync(
         },
     )?;
     if outcome.aborted {
-        return Ok((124, String::new(), String::new()));
+        let mut list = matched.into_inner().unwrap_or_default();
+        if list.is_empty() {
+            return Ok((124, String::new(), String::new()));
+        }
+        list.sort();
+        if let Some(limit) = max_results {
+            list.truncate(limit);
+        }
+        let mut out = if null_sep {
+            list.join("\0")
+        } else {
+            list.join("\n")
+        };
+        if !out.is_empty() {
+            out.push(if null_sep { '\0' } else { '\n' });
+        }
+        append_footer_hint(
+            &ctx.stats,
+            &format!(
+                "fd timed out; returned {} partial matches (narrow with -d <depth> or -E <dir>)",
+                list.len()
+            ),
+        );
+        return Ok((124, out, err_out));
     }
     let mut list = matched.into_inner().unwrap_or_default();
     // Entries the walk could not read are reported next to the matches, never instead of them.
