@@ -883,7 +883,7 @@ fn crosses_rotate_boundary(prev: u64, count: u64) -> bool {
 
 const LEDGER_LOCK_TIMEOUT: Duration = Duration::from_millis(200);
 
-struct LedgerLockGuard {
+pub(crate) struct LedgerLockGuard {
     #[cfg_attr(not(windows), allow(dead_code))]
     file: File,
 }
@@ -913,7 +913,7 @@ fn ledger_lock_path(path: &Path) -> PathBuf {
     ))
 }
 
-fn acquire_ledger_lock(path: &Path, exclusive: bool) -> Option<LedgerLockGuard> {
+pub(crate) fn acquire_ledger_lock(path: &Path, exclusive: bool) -> Option<LedgerLockGuard> {
     acquire_ledger_lock_with_timeout(path, exclusive, LEDGER_LOCK_TIMEOUT)
 }
 

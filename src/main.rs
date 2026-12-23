@@ -8,6 +8,7 @@ mod digest;
 mod encoding;
 mod hash_ops;
 mod install;
+mod mcp_trace;
 mod metrics;
 mod output;
 mod runner_win;
@@ -18,10 +19,11 @@ mod update;
 mod web;
 mod workspace_cache;
 
+use std::future::Future;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -183,7 +185,7 @@ struct RunArgs {
     cmd: String,
     /// Optional working directory (accepts /f/..., F:/..., or F:\...)
     cwd: Option<String>,
-    /// Optional timeout in milliseconds for the command itself (distinct from the MCP client's own tool deadline; long calls send progress notifications when requested, or use `session` for persistent/long-running tasks)
+    /// Command timeout in milliseconds (default 60000). Set a larger value or use `session` for long tasks.
     timeout_ms: Option<u64>,
     /// Fold repetitive build/test chatter and duplicate lines (default false)
     compact: Option<bool>,
@@ -220,7 +222,7 @@ struct RunBatchArgs {
     jobs: Option<Vec<BatchJobArg>>,
     /// Default working directory for all jobs in this batch
     cwd: Option<String>,
-    /// Default per-job timeout in milliseconds
+    /// Per-job timeout (default 60000 ms). A positive value also sets the batch limit when default timeouts are enabled.
     timeout_ms: Option<u64>,
     /// Maximum concurrent jobs (defaults to CPU count, up to 32)
     max_concurrency: Option<usize>,
@@ -266,6 +268,8 @@ struct FastshMcp {
     tool_router: ToolRouter<Self>,
     sessions: Arc<SessionManager>,
     metrics_writer: Arc<metrics::MetricsWriter>,
+    trace: mcp_trace::Trace,
+    default_timeout_ms: Option<u64>,
     root: Option<PathBuf>,
     env_max_output_bytes: Option<usize>,
     client_name: Arc<OnceLock<String>>,
@@ -273,7 +277,9 @@ struct FastshMcp {
 
 impl FastshMcp {
     fn new(root: Option<PathBuf>) -> Self {
-        Self::with_metrics_writer(root, Arc::new(metrics::MetricsWriter::new()))
+        let mut server = Self::with_metrics_writer(root, Arc::new(metrics::MetricsWriter::new()));
+        server.trace = mcp_trace::Trace::from_env();
+        server
     }
 
     #[cfg(test)]
@@ -298,6 +304,8 @@ impl FastshMcp {
             tool_router,
             sessions: Arc::new(SessionManager::new()),
             metrics_writer,
+            trace: mcp_trace::Trace::default(),
+            default_timeout_ms: default_mcp_timeout_ms(),
             root,
             env_max_output_bytes: output::env_max_output_bytes(),
             client_name: Arc::new(OnceLock::new()),
@@ -398,6 +406,153 @@ fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (sh
     (cancel, CancelBridgeGuard(Some(handle)))
 }
 
+const DEFAULT_MCP_TIMEOUT_MS: u64 = 60_000;
+
+fn parse_default_mcp_timeout_ms(value: Option<&str>) -> Option<u64> {
+    match value.and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(ms) => Some(ms.min(shell::MAX_TIMEOUT_MS)),
+        None => Some(DEFAULT_MCP_TIMEOUT_MS),
+    }
+}
+
+fn default_mcp_timeout_ms() -> Option<u64> {
+    parse_default_mcp_timeout_ms(std::env::var("FASTSH_DEFAULT_TIMEOUT_MS").ok().as_deref())
+}
+
+fn dag_critical_path_ms(jobs: &[BatchJob]) -> u64 {
+    let has_dag = jobs
+        .iter()
+        .any(|j| !j.after.is_empty() || !j.after_any.is_empty());
+    if !has_dag {
+        return 0;
+    }
+    let id_to_idx: std::collections::HashMap<&str, usize> = jobs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, j)| j.id.as_deref().map(|id| (id, i)))
+        .collect();
+    let job_ms: Vec<u64> = jobs
+        .iter()
+        .map(|j| j.timeout_ms.unwrap_or(0).min(shell::MAX_TIMEOUT_MS))
+        .collect();
+    let mut dist = job_ms.clone();
+    // Bounded Bellman-Ford relaxation over DAG edges (terminates even on cyclic invalid DAGs).
+    for _ in 0..jobs.len() {
+        let mut changed = false;
+        for (i, job) in jobs.iter().enumerate() {
+            let mut dep_max = 0u64;
+            for dep in job.after.iter().chain(job.after_any.iter()) {
+                if let Some(&dep_idx) = id_to_idx.get(dep.as_str()) {
+                    dep_max = dep_max.max(dist[dep_idx]);
+                }
+            }
+            let cand = dep_max
+                .saturating_add(job_ms[i])
+                .min(shell::MAX_TIMEOUT_MS);
+            if cand > dist[i] {
+                dist[i] = cand;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    dist.into_iter().max().unwrap_or(0)
+}
+
+fn batch_timeout_ms(
+    explicit: Option<u64>,
+    default: Option<u64>,
+    jobs: &[BatchJob],
+    max_concurrency: Option<usize>,
+) -> Option<u64> {
+    default?;
+    let longest = jobs
+        .iter()
+        .filter_map(|j| j.timeout_ms)
+        .max()?
+        .min(shell::MAX_TIMEOUT_MS);
+    let default_conc = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .min(32);
+    let conc = max_concurrency.unwrap_or(default_conc).clamp(1, 32);
+    let conc_waves = jobs.len().div_ceil(conc).max(1) as u64;
+    let wave_budget = longest.saturating_mul(conc_waves);
+    let dag_budget = dag_critical_path_ms(jobs);
+    let required = longest
+        .max(wave_budget)
+        .max(dag_budget)
+        .min(shell::MAX_TIMEOUT_MS);
+    // Top-level `timeout_ms` is the default per-job timeout; never kill a job that
+    // explicitly requested a longer per-job timeout or a multi-wave serial/DAG batch.
+    if let Some(ms) = explicit.filter(|&ms| ms > 0) {
+        return Some(ms.max(required).min(shell::MAX_TIMEOUT_MS));
+    }
+    Some(
+        required
+            .max(longest.saturating_mul(2))
+            .clamp(120_000, shell::MAX_TIMEOUT_MS),
+    )
+}
+
+async fn run_with_batch_deadline(
+    batch: impl Future<Output = shell::BatchOutput>,
+    job_count: usize,
+    total_ms: Option<u64>,
+    cancel: shell::CancelHandle,
+) -> (shell::BatchOutput, Option<u64>) {
+    let Some(ms) = total_ms else {
+        return (batch.await, None);
+    };
+    tokio::pin!(batch);
+    let start = Instant::now();
+    match tokio::time::timeout(Duration::from_millis(ms), &mut batch).await {
+        Ok(out) => (out, None),
+        Err(_) => {
+            // Keep polling longer than inner command WATCHDOG_GRACE_MS (1000ms) so
+            // watchdogs finish reaping and preserve completed sibling job results.
+            cancel.cancel();
+            let out = tokio::time::timeout(Duration::from_millis(1_500), batch)
+                .await
+                .unwrap_or_else(|_| shell::BatchOutput {
+                    results: vec![Err("batch timed out before cleanup completed".into()); job_count],
+                    total_elapsed_ms: start.elapsed().as_millis(),
+                });
+            (out, Some(ms))
+        }
+    }
+}
+
+fn add_default_timeout_hint(out: &mut shell::RunOutput, timeout_ms: Option<u64>) {
+    if let Some(ms) = timeout_ms.filter(|_| out.timed_out) {
+        let hint = out.hint.get_or_insert_default();
+        if !hint.is_empty() {
+            hint.push_str(" · ");
+        }
+        hint.push_str(&format!(
+            "default timeout {ms}ms, increase `timeout_ms` or use `session`"
+        ));
+    }
+}
+
+fn heartbeat_limit(timeout_ms: Option<u64>, fallback_secs: Option<&str>) -> Option<Duration> {
+    if let Some(ms) = timeout_ms {
+        return Some(Duration::from_millis(ms.min(shell::MAX_TIMEOUT_MS) + 5_000));
+    }
+    let secs = fallback_secs.and_then(|s| s.trim().parse().ok()).unwrap_or(180);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+fn max_heartbeat_duration(timeout_ms: Option<u64>) -> Option<Duration> {
+    heartbeat_limit(
+        timeout_ms,
+        std::env::var("FASTSH_MAX_HEARTBEAT_SECS").ok().as_deref(),
+    )
+}
+
 /// How often a running `run`/`run_batch` call sends MCP progress notifications when the
 /// request includes a `progressToken`. Clients with idle timeouts keep waiting while it ticks.
 const PROGRESS_HEARTBEAT: std::time::Duration = if cfg!(test) {
@@ -408,12 +563,26 @@ const PROGRESS_HEARTBEAT: std::time::Duration = if cfg!(test) {
 
 fn start_progress_heartbeat(
     ctx: &rmcp::service::RequestContext<rmcp::RoleServer>,
+    max_duration: Option<Duration>,
 ) -> CancelBridgeGuard {
     let Some(token) = ctx.meta.get_progress_token() else {
         return CancelBridgeGuard(None);
     };
     let peer = ctx.peer.clone();
-    let handle = tokio::spawn(async move {
+    let handle = tokio::spawn(progress_loop(max_duration, move |secs| {
+        let peer = peer.clone();
+        let note = rmcp::model::ProgressNotificationParam::new(token.clone(), secs)
+            .with_message(format!("still running ({secs:.0}s)"));
+        async move { peer.notify_progress(note).await.is_ok() }
+    }));
+    CancelBridgeGuard(Some(handle))
+}
+
+async fn progress_loop<F: Future<Output = bool>>(
+    max_duration: Option<Duration>,
+    mut notify: impl FnMut(f64) -> F,
+) {
+    let send = async {
         let t0 = Instant::now();
         let mut tick = tokio::time::interval_at(
             tokio::time::Instant::now() + PROGRESS_HEARTBEAT,
@@ -422,15 +591,18 @@ fn start_progress_heartbeat(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            let secs = t0.elapsed().as_secs_f64();
-            let note = rmcp::model::ProgressNotificationParam::new(token.clone(), secs)
-                .with_message(format!("still running ({secs:.0}s)"));
-            if peer.notify_progress(note).await.is_err() {
+            let elapsed = t0.elapsed();
+            if max_duration.is_some_and(|max| elapsed >= max) || !notify(elapsed.as_secs_f64()).await {
                 break;
             }
         }
-    });
-    CancelBridgeGuard(Some(handle))
+    };
+    // Include blocked notifications in the limit, even when the client stops reading.
+    if let Some(max) = max_duration {
+        let _ = tokio::time::timeout(max, send).await;
+    } else {
+        send.await;
+    }
 }
 
 fn cap_mcp_error(msg: String, raw_cap: usize) -> String {
@@ -465,15 +637,19 @@ impl FastshMcp {
         let t0 = Instant::now();
         let compact = args.compact.unwrap_or(false);
         let client = self.client_for(&ctx);
+        let timeout_ms = args.timeout_ms.or(self.default_timeout_ms);
+        let request = self.trace.enter(&ctx.id, &client, "run", timeout_ms, || {
+            mcp_trace::preview(&args.cmd)
+        });
         let cap = args
             .max_output_bytes
             .unwrap_or_else(|| self.default_run_cap_for_client(&client));
         let (cancel, _guard) = link_mcp_cancel(&ctx);
-        let _progress = start_progress_heartbeat(&ctx);
+        let _progress = start_progress_heartbeat(&ctx, max_heartbeat_duration(timeout_ms));
         match shell::run_command_with_root_cancel(
             &args.cmd,
             args.cwd.as_deref(),
-            args.timeout_ms,
+            timeout_ms,
             self.root.as_deref(),
             Some(cancel),
         )
@@ -481,6 +657,9 @@ impl FastshMcp {
         {
             Ok(mut out) => {
                 metrics::attach_replaceable_hint(&mut out, &args.cmd);
+                if args.timeout_ms.is_none() {
+                    add_default_timeout_hint(&mut out, timeout_ms);
+                }
                 let mut measured =
                     output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
                 if let Some(wire_cap) = output::antigravity_wire_cap(cap) {
@@ -508,6 +687,7 @@ impl FastshMcp {
                 if ctx.ct.is_cancelled() {
                     ev.mark_cancelled();
                 }
+                request.done(&ev);
                 self.metrics_writer.record(ev);
                 if metrics::is_command_failure(&args.cmd, &out) {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
@@ -553,6 +733,7 @@ impl FastshMcp {
                 if ctx.ct.is_cancelled() {
                     ev.mark_cancelled();
                 }
+                request.done(&ev);
                 self.metrics_writer.record(ev);
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
@@ -595,48 +776,102 @@ impl FastshMcp {
         let budget = args
             .max_output_bytes
             .unwrap_or_else(|| self.default_batch_cap());
+        let client = self.client_for(&ctx);
+        let mut execution_jobs = jobs.clone();
+        for job in &mut execution_jobs {
+            job.timeout_ms = job.timeout_ms.or(self.default_timeout_ms);
+        }
+        let total_ms = batch_timeout_ms(
+            args.timeout_ms,
+            self.default_timeout_ms,
+            &execution_jobs,
+            args.max_concurrency,
+        );
+        let request = self.trace.enter(&ctx.id, &client, "run_batch", total_ms, || {
+            let first = jobs
+                .first()
+                .map(|j| mcp_trace::preview(&j.cmd))
+                .unwrap_or_default();
+            format!("{} jobs {first}", jobs.len())
+        });
         if jobs.is_empty() {
             let msg = cap_mcp_error(
                 "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]".to_string(),
                 budget,
             );
+            request.finish(msg.len() as u64, true, false, ctx.ct.is_cancelled());
             return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
         }
         let compact = args.compact.unwrap_or(false);
         let fail_fast = args.fail_fast.unwrap_or(false);
-        let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
-        let _progress = start_progress_heartbeat(&ctx);
-        let mut batch_out = shell::run_batch_with_opts_cancel(
-            jobs.clone(),
+        let _progress = start_progress_heartbeat(&ctx, max_heartbeat_duration(total_ms));
+        let batch = shell::run_batch_with_opts_cancel(
+            execution_jobs,
             args.max_concurrency,
             self.root.as_deref(),
             fail_fast,
-            Some(cancel),
-        )
-        .await;
+            Some(cancel.clone()),
+        );
+        let (mut batch_out, expired) = run_with_batch_deadline(batch, jobs.len(), total_ms, cancel).await;
         metrics::attach_replaceable_hints(&mut batch_out, &jobs);
-        let mut measured =
-            output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
+        for (job, result) in jobs.iter().zip(&mut batch_out.results) {
+            if job.timeout_ms.is_none() {
+                if let Ok(out) = result {
+                    add_default_timeout_hint(out, self.default_timeout_ms);
+                }
+            }
+        }
+        let notice = expired
+            .map(|ms| {
+                let kind = if args.timeout_ms.is_some_and(|v| v > 0) {
+                    "batch"
+                } else {
+                    "default batch"
+                };
+                format!("[{kind} timeout {ms}ms, increase `timeout_ms` or use `session`]\n")
+            })
+            .unwrap_or_default();
+        let render = |cap: usize| {
+            let body_cap = if cap == 0 {
+                0
+            } else {
+                cap.saturating_sub(notice.len()).max(1)
+            };
+            let mut out = output::format_budgeted_batch_measured(&batch_out, &jobs, body_cap, compact);
+            if !notice.is_empty() {
+                if cap > 0 && cap <= notice.len() {
+                    out.text = cap_mcp_error(notice.clone(), cap);
+                } else {
+                    out.text.insert_str(0, &notice);
+                }
+                out.sent_bytes = out.text.len();
+            }
+            out
+        };
+        let mut measured = render(budget);
         if let Some(wire_cap) = output::antigravity_wire_cap(budget) {
             if output::json_escaped_len(&measured.text) > wire_cap {
-                measured.text = output::enforce_wire_budget(budget, wire_cap, |b| {
-                    output::format_budgeted_batch_measured(&batch_out, &jobs, b, compact).text
-                });
+                measured.text = output::enforce_wire_budget(budget, wire_cap, |b| render(b).text);
                 measured.sent_bytes = measured.text.len();
             }
         }
         let mut ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
+        if expired.is_some() {
+            ev.timed_out = ev.timed_out.max(1);
+            ev.failed = ev.failed.max(1);
+        }
         if ctx.ct.is_cancelled() {
             ev.mark_cancelled();
         }
+        request.done(&ev);
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
             && batch_out.results.iter().zip(jobs.iter()).all(|(r, job)| match r {
                 Ok(o) => metrics::is_command_failure(&job.cmd, o),
                 Err(_) => true,
             });
-        if all_failed {
+        if all_failed || expired.is_some() {
             Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
         } else {
             Ok(CallToolResult::success(vec![ContentBlock::text(measured.text)]))
@@ -653,6 +888,22 @@ impl FastshMcp {
         let client = self.client_for(&ctx);
         let action_name = args.action.clone();
         let action_cwd = args.cwd.clone();
+        let request = self.trace.enter(
+            &ctx.id,
+            &client,
+            "session",
+            args.timeout_ms.or(args.wait_ms),
+            || {
+                let action = match action_name.as_str() {
+                    "start" | "read" | "write" | "kill" | "list" => action_name.as_str(),
+                    _ => "unknown",
+                };
+                format!(
+                    "{action} {}",
+                    mcp_trace::preview(args.cmd.as_deref().unwrap_or(""))
+                )
+            },
+        );
         let session_cap = self.default_run_cap_for_client(&client);
         if ctx.ct.is_cancelled() {
             let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -669,6 +920,7 @@ impl FastshMcp {
                 true,
             );
             ev.mark_cancelled();
+            request.done(&ev);
             self.metrics_writer.record(ev);
             return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
         }
@@ -754,60 +1006,46 @@ impl FastshMcp {
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         let was_cancelled = ctx.ct.is_cancelled()
             || cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
-        match res {
+        let (text, failed, timed_out) = match res {
             Ok(Ok(mut text)) => {
                 if action_name == "list" {
                     text = cap_mcp_error(text, session_cap);
                 }
-                let mut ev = metrics::build_session_event(
-                    &client,
-                    &action_name,
-                    action_cwd.as_deref(),
-                    elapsed_ms,
-                    text.len() as u64,
-                    false,
-                );
-                if was_cancelled {
-                    ev.mark_cancelled();
-                }
-                self.metrics_writer.record(ev);
-                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+                // A wait_for timeout leaves the session running and returns a success footer.
+                let timed_out = text
+                    .lines()
+                    .next_back()
+                    .is_some_and(|footer| footer.contains(" · wait_for timed out — session still running"));
+                (text, false, timed_out)
             }
             Ok(Err(err)) => {
+                let timed_out = err.contains("busy: timed out") || err.contains("stdin write timed out");
                 let msg = cap_mcp_error(format!("{err}\n[{elapsed_ms}ms · error]"), session_cap);
-                let mut ev = metrics::build_session_event(
-                    &client,
-                    &action_name,
-                    action_cwd.as_deref(),
-                    elapsed_ms,
-                    msg.len() as u64,
-                    true,
-                );
-                if was_cancelled {
-                    ev.mark_cancelled();
-                }
-                self.metrics_writer.record(ev);
-                Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
+                (msg, true, timed_out)
             }
             Err(e) => {
                 let msg = cap_mcp_error(
                     format!("session task error: {e}\n[{elapsed_ms}ms · error]"),
                     session_cap,
                 );
-                let mut ev = metrics::build_session_event(
-                    &client,
-                    &action_name,
-                    action_cwd.as_deref(),
-                    elapsed_ms,
-                    msg.len() as u64,
-                    true,
-                );
-                if was_cancelled {
-                    ev.mark_cancelled();
-                }
-                self.metrics_writer.record(ev);
-                Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
+                (msg, true, false)
             }
+        };
+        let ev = metrics::build_session_event(
+            &client,
+            &action_name,
+            action_cwd.as_deref(),
+            elapsed_ms,
+            text.len() as u64,
+            failed,
+        )
+        .with_cancelled(was_cancelled);
+        request.finish(ev.sent_b, failed, timed_out, was_cancelled);
+        self.metrics_writer.record(ev);
+        if failed {
+            Ok(CallToolResult::error(vec![ContentBlock::text(text)]))
+        } else {
+            Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
         }
     }
 }
@@ -1226,8 +1464,11 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let resolved_root = resolve_cli_root(root)?;
             let mcp = FastshMcp::new(resolved_root);
             let metrics_writer = mcp.metrics_writer();
-            let service = mcp.serve(rmcp::transport::stdio()).await?;
+            let trace = mcp.trace.clone();
+            let stdout = mcp_trace::TracingStdout::new(tokio::io::stdout(), trace.clone());
+            let service = mcp.serve((tokio::io::stdin(), stdout)).await?;
             let wait_res = service.waiting().await;
+            trace.drain().await;
             let _ = tokio::task::spawn_blocking(move || metrics_writer.shutdown()).await;
             wait_res?;
         }
@@ -1824,6 +2065,14 @@ mod tests {
         tag: &str,
         msgs: &[&str],
     ) -> (Vec<serde_json::Value>, Vec<metrics::MetricEvent>) {
+        run_mcp_test(tag, msgs, |_| {}).await
+    }
+
+    async fn run_mcp_test(
+        tag: &str,
+        msgs: &[&str],
+        configure: impl FnOnce(&mut FastshMcp),
+    ) -> (Vec<serde_json::Value>, Vec<metrics::MetricEvent>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let metrics_file = std::env::temp_dir().join(format!(
@@ -1831,12 +2080,15 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&metrics_file);
-        let mcp = FastshMcp::with_metrics_path(None, metrics_file.clone());
+        let mut mcp = FastshMcp::with_metrics_path(None, metrics_file.clone());
+        configure(&mut mcp);
         let writer = mcp.metrics_writer();
 
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let (stdin, output) = tokio::io::split(server_io);
+        let stdout = mcp_trace::TracingStdout::new(output, mcp.trace.clone());
         let server_task = tokio::spawn(async move {
-            let svc = mcp.serve(server_io).await.unwrap();
+            let svc = mcp.serve((stdin, stdout)).await.unwrap();
             let _ = svc.waiting().await;
         });
 
@@ -1867,6 +2119,190 @@ mod tests {
         let _ = std::fs::remove_file(&metrics_file);
         let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
         (resps, recorded)
+    }
+
+    #[tokio::test]
+    async fn mcp_deadlines_and_wire_trace_cover_all_tools() {
+        let path = std::env::temp_dir().join(format!("fastsh-mcp-trace-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let trace = mcp_trace::Trace::at_path(path.clone());
+        let msgs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"codex","version":"0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":"slow","method":"tools/call","params":{"name":"run","arguments":{"cmd":"sleep 2"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["sleep 2"],"jobs":[{"cmd":"sleep 2"},{"cmd":"echo private_argument","timeout_ms":10000}]}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo ignored","timeout_ms":0}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_batch","arguments":{"timeout_ms":50,"jobs":[{"id":"a","cmd":"sleep 0.15 && echo kept","timeout_ms":4000},{"cmd":"echo after","after":["a"]}]}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"session","arguments":{"action":"list"}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":[]}}}"#,
+        ];
+        let (responses, events) = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_mcp_test("deadlines", &msgs, |mcp| {
+                mcp.default_timeout_ms = Some(50);
+                mcp.trace = trace.clone();
+            }),
+        )
+        .await
+        .expect("MCP request hung");
+        trace.drain().await;
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("jsonl.lock"));
+        let body = |i: usize| responses[i]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            body(1).contains("default timeout 50ms") && body(1).contains("session"),
+            "{}",
+            body(1)
+        );
+        assert_eq!(body(2).matches("default timeout 50ms").count(), 2, "{}", body(2));
+        assert!(body(2).contains("private_argument"));
+        assert!(
+            body(3).contains("timed out") && !body(3).contains("default"),
+            "{}",
+            body(3)
+        );
+        assert!(body(4).contains("kept") && body(4).contains("after"), "{}", body(4));
+        assert_ne!(responses[4]["result"]["isError"], true);
+        assert_ne!(responses[5]["result"]["isError"], true);
+        assert_eq!(responses[6]["result"]["isError"], true);
+        assert_eq!(events[0].timed_out, 1);
+        assert_eq!(events[1].timed_out, 2);
+        assert_eq!(events[3].timed_out, 0);
+        assert!(!raw.contains("private_argument"));
+        let records: Vec<serde_json::Value> = raw.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        for (id, tool, expect_timeout) in [
+            (serde_json::json!("slow"), "run", true),
+            (serde_json::json!(3), "run_batch", true),
+            (serde_json::json!(4), "run", true),
+            (serde_json::json!(5), "run_batch", false),
+            (serde_json::json!(6), "session", false),
+            (serde_json::json!(7), "run_batch", false),
+        ] {
+            let frames: Vec<_> = records.iter().filter(|r| r["req_id"] == id).collect();
+            assert_eq!(frames.len(), 3, "{id}: {raw}");
+            assert_eq!(frames[0]["event"], "req_enter");
+            assert_eq!(frames[0]["tool"], tool);
+            assert_eq!(frames[1]["event"], "req_done");
+            assert_eq!(frames[1]["timed_out"], expect_timeout);
+            assert_eq!(frames[1]["cancelled"], false);
+            assert_eq!(frames[2]["event"], "wire_flushed");
+            assert!(frames[2]["bytes"].as_u64().unwrap() > frames[1]["sent_b"].as_u64().unwrap());
+        }
+    }
+
+    #[test]
+    fn mcp_timeout_and_heartbeat_config() {
+        for invalid in [
+            None,
+            Some(""),
+            Some("-1"),
+            Some("abc"),
+            Some("18446744073709551616"),
+        ] {
+            assert_eq!(parse_default_mcp_timeout_ms(invalid), Some(60_000));
+        }
+        assert_eq!(parse_default_mcp_timeout_ms(Some("0")), None);
+        assert_eq!(parse_default_mcp_timeout_ms(Some(" 45 ")), Some(45));
+        assert_eq!(
+            parse_default_mcp_timeout_ms(Some("18446744073709551615")),
+            Some(shell::MAX_TIMEOUT_MS)
+        );
+        assert_eq!(
+            heartbeat_limit(Some(12), Some("0")),
+            Some(Duration::from_millis(5012))
+        );
+        assert_eq!(heartbeat_limit(None, None), Some(Duration::from_secs(180)));
+        assert_eq!(
+            heartbeat_limit(None, Some("invalid")),
+            Some(Duration::from_secs(180))
+        );
+        assert_eq!(heartbeat_limit(None, Some("1")), Some(Duration::from_secs(1)));
+        assert_eq!(heartbeat_limit(None, Some("0")), None);
+
+        let mut job = BatchJob {
+            id: None,
+            cmd: "echo ok".into(),
+            cwd: None,
+            timeout_ms: Some(10),
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: None,
+        };
+        assert_eq!(batch_timeout_ms(None, None, &[job.clone()], None), None);
+        assert_eq!(batch_timeout_ms(Some(100), None, &[job.clone()], None), None);
+        assert_eq!(batch_timeout_ms(None, Some(10), &[job.clone()], None), Some(120_000));
+        job.timeout_ms = Some(150_000);
+        assert_eq!(batch_timeout_ms(None, Some(10), &[job.clone()], None), Some(300_000));
+        // Per-job timeout override must not be clipped by smaller top-level default.
+        assert_eq!(batch_timeout_ms(Some(30), Some(10), &[job.clone()], None), Some(150_000));
+        let mut short_job = job.clone();
+        short_job.timeout_ms = Some(30);
+        assert_eq!(batch_timeout_ms(Some(30), Some(10), &[short_job], None), Some(30));
+        // Serial concurrency waves and DAG chains expand the batch budget accordingly.
+        let serial_jobs = vec![
+            BatchJob {
+                id: Some("a".into()),
+                cmd: "echo 1".into(),
+                cwd: None,
+                timeout_ms: Some(60_000),
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+            BatchJob {
+                id: Some("b".into()),
+                cmd: "echo 2".into(),
+                cwd: None,
+                timeout_ms: Some(60_000),
+                after: vec!["a".into()],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+            BatchJob {
+                id: Some("c".into()),
+                cmd: "echo 3".into(),
+                cwd: None,
+                timeout_ms: Some(60_000),
+                after: vec!["b".into()],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+        ];
+        assert_eq!(batch_timeout_ms(None, Some(60_000), &serial_jobs, None), Some(180_000));
+        assert_eq!(batch_timeout_ms(None, Some(60_000), &serial_jobs, Some(1)), Some(180_000));
+        job.timeout_ms = Some(u64::MAX);
+        assert_eq!(
+            batch_timeout_ms(None, Some(10), &[job], None),
+            Some(shell::MAX_TIMEOUT_MS)
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_batch_deadline_bounds_unresponsive_cleanup() {
+        let cancel = shell::CancelHandle::new();
+        let stalled = run_with_batch_deadline(std::future::pending(), 2, Some(20), cancel.clone());
+        let (out, expired) = tokio::time::timeout(Duration::from_secs(4), stalled)
+            .await
+            .expect("batch did not return after cancellation");
+        assert!(cancel.is_cancelled());
+        assert_eq!(expired, Some(20));
+        assert_eq!(out.results.len(), 2);
+        assert!(out.results.iter().all(Result::is_err));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_deadline_stops_a_stalled_notification() {
+        let mut sent = 0;
+        let limit = PROGRESS_HEARTBEAT * 3;
+        let task = progress_loop(Some(limit), |_| {
+            sent += 1;
+            std::future::pending()
+        });
+        tokio::time::timeout(limit * 3, task)
+            .await
+            .expect("stalled heartbeat");
+        assert_eq!(sent, 1);
     }
 
     #[tokio::test]

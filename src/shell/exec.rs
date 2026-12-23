@@ -5553,7 +5553,7 @@ async fn try_direct_builtin(
 /// Upper bound for caller-supplied timeouts: one year, safely below Windows
 /// `Instant` overflow, Tokio's ~2.17-year timer-wheel cap, and the deno path's
 /// `ms + 200` arithmetic.
-const MAX_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+pub(crate) const MAX_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
 
 pub(super) async fn run_command_with_root_env_and_files_cancel(
     cmd: &str,

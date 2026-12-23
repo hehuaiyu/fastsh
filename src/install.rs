@@ -689,6 +689,8 @@ const ANTIGRAVITY_TOOL_ROUTE: &str = "call `mcp_fastsh_run`, `mcp_fastsh_run_bat
 /// Header of the content Antigravity rules/workflows were rendered with; used to recognize the
 /// legacy `~/.gemini/antigravity/global_workflows/fastsh.md` as fastsh-owned before removing it.
 const RULE_CONTENT_HEADING: &str = "# fastsh Usage (Windows)";
+const MCP_TIMEOUT_RULE: &str = "- Commands default to a 60s timeout. For long commands, set `timeout_ms` explicitly or use `session`.\n";
+const ANTIGRAVITY_FILE_RULE: &str = "- Prefer native `read_file`/`edit_file` for single files.\n";
 
 fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_shell: bool) -> String {
     let mut out = String::new();
@@ -702,6 +704,8 @@ fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_
     out.push_str(&format!(
         "- Use fastsh MCP instead of `run_command` for local searches, file/log inspection, git/build/test runs, and web doc fetches: {ANTIGRAVITY_TOOL_ROUTE}.\n"
     ));
+    out.push_str(MCP_TIMEOUT_RULE);
+    out.push_str(ANTIGRAVITY_FILE_RULE);
     out.push_str(
         "- Batch independent lookups in 1 `run_batch` call; pass `compact: true` or `max_output_bytes`, narrow reads with `outline`/`slice`/`rg --counts`, and bound broad `fd` scans with `-d 4` / `--max-results`.\n",
     );
@@ -755,7 +759,9 @@ fn render_skill_content(naming: RuleNaming, include_allow_shell: bool) -> String
     out.push_str("## MCP Tools\n");
     if antigravity {
         out.push_str(&format!("- Route: {ANTIGRAVITY_TOOL_ROUTE}. Arguments are identical either way.\n"));
+        out.push_str(ANTIGRAVITY_FILE_RULE);
     }
+    out.push_str(MCP_TIMEOUT_RULE);
     out.push_str(&format!(
         "- `{run_tool}`: single command (`cmd`, optional `cwd`, `timeout_ms`, `compact`, `max_output_bytes`).\n"
     ));
@@ -842,6 +848,7 @@ fn render_rule_content(
     out.push_str(&format!(
         "- Use `fastsh` MCP ({tools_list}) instead of {native_list} for local code/file searches, log/JSON inspection, multi-step checks, git/build/test runs, and web fetches.\n"
     ));
+    out.push_str(MCP_TIMEOUT_RULE);
     out.push_str(&format!(
         "- Batch independent lookups in 1 call with {batch_name} (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{{id, cmd, after: [\"prev\"]}}]` (`$OUT_prev` / `$FILE_prev`).\n"
     ));
@@ -9580,6 +9587,8 @@ console.log("GUARD_TRUTH_TABLE_OK");
             RuleNaming::Plain,
         ] {
             let rule = render_rule_content(true, naming, true);
+            assert!(rule.contains(MCP_TIMEOUT_RULE));
+            assert_eq!(rule.contains(ANTIGRAVITY_FILE_RULE), naming == RuleNaming::Antigravity);
             assert!(
                 rule.contains("Prefer built-in `which` over `where`"),
                 "missing `which` over `where` in {naming:?}:\n{rule}"

@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
 #[allow(unused_imports)]
 pub use batch::run_batch_with_opts;
-pub(crate) use exec::{dispatch_subcommand_raw, lookup_env_ci, write_pipes_async, SubcommandOutput};
+pub(crate) use exec::{dispatch_subcommand_raw, lookup_env_ci, write_pipes_async, SubcommandOutput, MAX_TIMEOUT_MS};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
 #[cfg(test)]
